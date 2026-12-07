@@ -1,0 +1,23 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+  functions = "netlify/functions"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  node_bundler = "esbuild"
+
+# Sviluppo locale: `npm run dev` avvia Vite + Functions + Blobs emulati su http://localhost:8888
+[dev]
+  command = "npm run dev:frontend"
+  targetPort = 5173
+  port = 8888
+  framework = "#custom"
+
+# Single page app: ogni rotta non trovata torna a index.html
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
