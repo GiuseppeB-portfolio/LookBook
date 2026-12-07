@@ -46,3 +46,7 @@ export const ALLOWED_MEDIA_TYPES = ["image/jpeg", "image/png", "image/webp"];
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 
 export const BRAND_MAX_LENGTH = 60;
+
+// Conversazione a più turni
+export const MAX_FOLLOWUPS = 10; // domande successive per valutazione, per contenere i costi
+export const FOLLOWUP_MAX_LENGTH = 1000; // caratteri per messaggio

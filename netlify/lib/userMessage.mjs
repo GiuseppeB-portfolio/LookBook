@@ -43,3 +43,21 @@ export function messageForStorage(message, imageKey) {
     ),
   };
 }
+
+/**
+ * Ricostruisce la cronologia da inviare a Claude a partire dai messaggi salvati,
+ * rimettendo la foto (in base64) al posto del riferimento al blob.
+ */
+export function rehydrateMessages(storedMessages, image) {
+  return storedMessages.map((message) => {
+    if (typeof message.content === "string") return { role: message.role, content: message.content };
+    return {
+      role: message.role,
+      content: message.content.map((block) =>
+        block.type === "image" && block.source?.type === "blob_ref"
+          ? { type: "image", source: { type: "base64", media_type: image.media_type, data: image.base64 } }
+          : block,
+      ),
+    };
+  });
+}

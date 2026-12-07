@@ -2,7 +2,12 @@
 
 Sistema di valutazione automatica del prezzo dei capi d'abbigliamento usati per **LookBook**, marketplace italiano di moda second-hand.
 
-L'utente carica la foto del capo, indica categoria, brand e stato; un modello Claude (Anthropic) analizza immagine e dati e restituisce un prezzo consigliato, un range realistico, una motivazione strutturata e dei suggerimenti per vendere più velocemente.
+L'utente carica la foto del capo, indica categoria, brand e stato; un modello Claude (Anthropic) analizza immagine e dati e restituisce un prezzo consigliato, un range realistico, una motivazione strutturata e dei suggerimenti per vendere più velocemente. Dopo la valutazione l'utente può continuare la conversazione con domande di approfondimento sullo stesso capo (cambio di prezzo, testo dell'annuncio, foto).
+
+**Demo live:** [lookbook-smart-pricing.netlify.app](https://lookbook-smart-pricing.netlify.app)
+
+<!-- Per aggiungere uno screenshot: salva l'immagine in docs/screenshot.png e togli il commento alla riga seguente -->
+<!-- ![Esempio di valutazione](docs/screenshot.png) -->
 
 ## Stack
 
@@ -29,6 +34,11 @@ Netlify Function  netlify/functions/valuta.mjs
   │  6. salva conversazione e immagine su Netlify Blobs
   ▼
 Risposta JSON → renderizzata dal front end
+
+Domande successive
+  POST /api/valuta  { conversation_id, message }
+  → la funzione ricarica cronologia e foto da Blobs, le reinvia a Claude
+    con la nuova domanda e salva il turno con scrittura condizionale (etag)
 ```
 
 ## Struttura del progetto
@@ -49,6 +59,7 @@ LookBook/
 │   ├── App.jsx
 │   ├── index.css
 │   ├── components/
+│   │   ├── FollowUpChat.jsx      # conversazione a più turni
 │   │   ├── ImageUpload.jsx
 │   │   ├── PricingForm.jsx
 │   │   └── PricingResult.jsx
@@ -57,14 +68,15 @@ LookBook/
 │       └── image.js              # resize + base64 lato client
 ├── netlify/
 │   ├── functions/
-│   │   └── valuta.mjs            # unico endpoint: POST valuta, GET recupera
+│   │   └── valuta.mjs            # unico endpoint: valutazione, domande successive, recupero
 │   └── lib/
 │       ├── systemPrompt.mjs      # system prompt dell'LLM (versionato)
 │       ├── schema.mjs            # JSON Schema della risposta
-│       ├── userMessage.mjs       # costruzione dello user message
+│       ├── userMessage.mjs       # user message e ricostruzione della cronologia
 │       ├── validation.mjs        # validazione input e normalizzazione output
 │       └── storage.mjs           # persistenza su Netlify Blobs
 └── tests/
+    ├── followup.test.js
     └── validation.test.js
 ```
 
@@ -141,6 +153,31 @@ Oltre ai campi richiesti dalla specifica (`suggested_price`, `range`, `motivatio
 
 Errori: `400` input non valido (con `details`), `429` rate limit, `502` risposta del modello non valida, `504` timeout.
 
+### `POST /api/valuta` (domanda successiva)
+
+Se il body contiene `conversation_id`, la richiesta è una domanda sulla valutazione già fatta.
+
+Request:
+
+```json
+{
+  "conversation_id": "ce0372da-8808-4a85-9354-cb7e4efd8321",
+  "message": "E se lo metto a 18 euro?"
+}
+```
+
+Response `200`:
+
+```json
+{
+  "conversation_id": "ce0372da-8808-4a85-9354-cb7e4efd8321",
+  "reply": "A 18 euro sei sopra il massimo del range...",
+  "followups_left": 9
+}
+```
+
+La funzione ricarica dal Blob la cronologia completa (foto compresa) e la invia a Claude insieme alla nuova domanda, così il modello ricorda il capo e la stima fatta. Le risposte successive sono in testo semplice, non in JSON. Limiti: 10 domande per valutazione, 1000 caratteri per messaggio. Errori aggiuntivi: `404` conversazione inesistente, `409` limite raggiunto o conversazione modificata in parallelo.
+
 ### `GET /api/valuta?id=<conversation_id>[&image=1]`
 
 Restituisce il record completo della conversazione salvata; con `image=1` include la foto in base64.
@@ -149,10 +186,14 @@ Restituisce il record completo della conversazione salvata; con `image=1` includ
 
 Ogni valutazione, riuscita o fallita, viene salvata su Netlify Blobs:
 
-- store `conversations`: id, data, modello, versione del system prompt, input, messaggi (user e assistant), risultato, `usage` dei token, latenza, `stop_reason`, eventuali errori e correzioni applicate;
+- store `conversations`: id, data, modello, versione del system prompt, input, tutti i messaggi della conversazione (user e assistant, turno per turno), risultato, `usage` dei token, latenza, `stop_reason`, eventuali errori e correzioni applicate; l'array `followups` registra modello, versione del prompt, token, latenza ed esito di ogni domanda successiva;
 - store `item-images`: la foto in base64, separata per tenere leggeri i record (nel messaggio salvato l'immagine è sostituita da un riferimento).
 
 Salvare la versione del system prompt permette di confrontare le stime prima e dopo una modifica al prompt.
+
+Gli aggiornamenti usano una scrittura condizionale (`onlyIfMatch` con l'etag letto): se due messaggi della stessa conversazione arrivano insieme, il secondo non sovrascrive il primo ma riceve un errore `409`.
+
+Dopo una valutazione l'id viene aggiunto all'URL (`?c=<id>`): ricaricando la pagina o aprendo il link, l'app recupera valutazione e chat dal server.
 
 ## Note e limiti
 

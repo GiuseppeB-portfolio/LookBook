@@ -17,8 +17,7 @@ async function readJson(response) {
   }
 }
 
-/** Invia i dati del capo e restituisce la valutazione generata da Claude. */
-export async function requestValuation({ category, brand, condition, image }) {
+async function post(payload) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
 
@@ -26,14 +25,14 @@ export async function requestValuation({ category, brand, condition, image }) {
     const response = await fetch(ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ category, brand, condition, image }),
+      body: JSON.stringify(payload),
       signal: controller.signal,
     });
     const data = await readJson(response);
 
     if (!response.ok) {
       const details = Array.isArray(data.details) ? ` ${data.details.join(" ")}` : "";
-      throw new Error((data.error || "Valutazione non riuscita.") + details);
+      throw new Error((data.error || "Richiesta non riuscita.") + details);
     }
     return data;
   } catch (err) {
@@ -43,6 +42,16 @@ export async function requestValuation({ category, brand, condition, image }) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Invia i dati del capo e restituisce la valutazione generata da Claude. */
+export function requestValuation({ category, brand, condition, image }) {
+  return post({ category, brand, condition, image });
+}
+
+/** Invia una domanda successiva sulla stessa valutazione. */
+export function sendFollowUp(conversationId, message) {
+  return post({ conversation_id: conversationId, message });
 }
 
 /** Recupera una valutazione salvata tramite il suo id. */

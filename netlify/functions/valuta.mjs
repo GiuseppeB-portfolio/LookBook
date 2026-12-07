@@ -1,15 +1,24 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { SYSTEM_PROMPT, SYSTEM_PROMPT_VERSION } from "../lib/systemPrompt.mjs";
 import { PRICING_SCHEMA } from "../lib/schema.mjs";
-import { validateInput, normalizeResult, isValidConversationId } from "../lib/validation.mjs";
-import { buildUserMessage, messageForStorage } from "../lib/userMessage.mjs";
-import { saveConversation, getConversation, saveImage, getImage } from "../lib/storage.mjs";
+import { MAX_FOLLOWUPS } from "../../shared/options.js";
+import { validateInput, validateFollowUp, normalizeResult, isValidConversationId } from "../lib/validation.mjs";
+import { buildUserMessage, messageForStorage, rehydrateMessages } from "../lib/userMessage.mjs";
+import {
+  saveConversation,
+  getConversation,
+  getConversationWithEtag,
+  updateConversation,
+  saveImage,
+  getImage,
+} from "../lib/storage.mjs";
 
 // Haiku è il default perché le funzioni sincrone di Netlify vanno in timeout
 // dopo 10 secondi (26 sul piano Pro, su richiesta). Per stime più accurate puoi
 // impostare ANTHROPIC_MODEL=claude-sonnet-5-5 nelle variabili d'ambiente.
 const MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-5-5";
 const MAX_TOKENS = 1024;
+const FOLLOWUP_MAX_TOKENS = 700;
 const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS) || 9000;
 
 let client;
@@ -70,6 +79,15 @@ async function handlePost(req) {
     return json({ error: "Body JSON non valido." }, 400);
   }
 
+  // Stesso endpoint, due operazioni: con conversation_id è una domanda successiva,
+  // senza è una nuova valutazione.
+  if (body && typeof body === "object" && "conversation_id" in body) {
+    return handleFollowUp(body);
+  }
+  return handleValuation(body);
+}
+
+async function handleValuation(body) {
   const validation = validateInput(body);
   if (!validation.ok) {
     return json({ error: "Dati non validi.", details: validation.errors }, 400);
@@ -93,6 +111,7 @@ async function handlePost(req) {
       image: { store: "item-images", key: id, media_type: input.mediaType },
     },
     messages: [messageForStorage(userMessage, id)],
+    followups: [],
   };
 
   const started = Date.now();
@@ -142,6 +161,106 @@ async function handlePost(req) {
   const persisted = await persist(record, input.imageBase64, input.mediaType);
 
   return json({ conversation_id: id, persisted, ...normalized.result });
+}
+
+async function handleFollowUp(body) {
+  const validation = validateFollowUp(body);
+  if (!validation.ok) {
+    return json({ error: "Dati non validi.", details: validation.errors }, 400);
+  }
+  const { conversationId, message } = validation.data;
+
+  const stored = await getConversationWithEtag(conversationId);
+  if (!stored) return json({ error: "Conversazione non trovata." }, 404);
+  const { record, etag } = stored;
+
+  if (record.status !== "ok") {
+    return json({ error: "Questa valutazione non è andata a buon fine: avviane una nuova." }, 409);
+  }
+  record.followups ??= [];
+  const used = record.followups.filter((f) => f.status === "ok").length;
+  if (used >= MAX_FOLLOWUPS) {
+    return json({ error: `Hai raggiunto il limite di ${MAX_FOLLOWUPS} domande per questa valutazione.` }, 409);
+  }
+  if (record.messages.at(-1)?.role !== "assistant") {
+    return json({ error: "Conversazione in uno stato non valido." }, 409);
+  }
+
+  const image = await getImage(conversationId);
+  if (!image?.base64) {
+    return json({ error: "Foto della valutazione non trovata: avvia una nuova valutazione." }, 409);
+  }
+
+  const userTurn = { role: "user", content: message };
+  const apiMessages = [...rehydrateMessages(record.messages, image), userTurn];
+  const meta = {
+    created_at: new Date().toISOString(),
+    model: MODEL,
+    system_prompt_version: SYSTEM_PROMPT_VERSION,
+  };
+
+  const started = Date.now();
+  let response;
+  try {
+    response = await getClient().messages.create({
+      model: MODEL,
+      max_tokens: FOLLOWUP_MAX_TOKENS,
+      system: SYSTEM_PROMPT,
+      messages: apiMessages,
+    });
+  } catch (err) {
+    const { status, message: errorMessage } = describeLlmError(err);
+    console.error(`[valuta] Errore LLM (follow-up) per ${conversationId}:`, err);
+    record.followups.push({
+      ...meta,
+      status: "error",
+      latency_ms: Date.now() - started,
+      error: { stage: "llm", message: err?.message ?? String(err), http_status: err?.status ?? null },
+    });
+    await updateConversation(record, etag).catch((e) => console.error("[valuta] Persistenza errore fallita:", e));
+    return json({ error: errorMessage, conversation_id: conversationId }, status);
+  }
+
+  const reply = response.content
+    .filter((b) => b.type === "text")
+    .map((b) => b.text)
+    .join("\n")
+    .trim();
+
+  if (response.stop_reason === "refusal" || !reply) {
+    return json({ error: "Il modello non ha fornito una risposta. Prova a riformulare la domanda." }, 502);
+  }
+
+  record.messages.push(userTurn, { role: "assistant", content: reply });
+  record.followups.push({
+    ...meta,
+    status: "ok",
+    latency_ms: Date.now() - started,
+    anthropic_message_id: response.id,
+    stop_reason: response.stop_reason,
+    usage: response.usage,
+  });
+  record.updated_at = new Date().toISOString();
+
+  let saved;
+  try {
+    saved = await updateConversation(record, etag);
+  } catch (err) {
+    console.error(`[valuta] Persistenza follow-up fallita per ${conversationId}:`, err);
+    return json({ error: "Non è stato possibile salvare il messaggio. Riprova." }, 500);
+  }
+  if (!saved) {
+    return json(
+      { error: "La conversazione è stata modificata nel frattempo (forse da un'altra scheda). Ricarica la pagina e riprova." },
+      409,
+    );
+  }
+
+  return json({
+    conversation_id: conversationId,
+    reply,
+    followups_left: MAX_FOLLOWUPS - used - 1,
+  });
 }
 
 async function handleGet(req) {

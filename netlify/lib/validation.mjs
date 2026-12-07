@@ -4,6 +4,7 @@ import {
   ALLOWED_MEDIA_TYPES,
   MAX_IMAGE_BYTES,
   BRAND_MAX_LENGTH,
+  FOLLOWUP_MAX_LENGTH,
 } from "../../shared/options.js";
 
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -92,6 +93,26 @@ export function validateInput(body) {
 
   if (errors.length) return { ok: false, errors };
   return { ok: true, data: { category, brand, condition, imageBase64, mediaType } };
+}
+
+/** Valida una domanda successiva: { conversation_id, message }. */
+export function validateFollowUp(body) {
+  const errors = [];
+  if (!isValidConversationId(body?.conversation_id)) {
+    errors.push("conversation_id mancante o non valido.");
+  }
+  // Teniamo gli a capo, togliamo gli altri caratteri di controllo
+  const message =
+    typeof body?.message === "string"
+      ? body.message.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, " ").replace(/\n{3,}/g, "\n\n").trim()
+      : "";
+  if (!message) {
+    errors.push("Il messaggio è vuoto.");
+  } else if (message.length > FOLLOWUP_MAX_LENGTH) {
+    errors.push(`Il messaggio non può superare ${FOLLOWUP_MAX_LENGTH} caratteri.`);
+  }
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, data: { conversationId: body.conversation_id, message } };
 }
 
 export function isValidConversationId(id) {

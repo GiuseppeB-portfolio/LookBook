@@ -20,6 +20,26 @@ export async function getConversation(id) {
   return conversations().get(id, { type: "json" });
 }
 
+/** Legge il record insieme al suo etag, per poterlo aggiornare in modo sicuro. */
+export async function getConversationWithEtag(id) {
+  const entry = await conversations().getWithMetadata(id, { type: "json" });
+  if (!entry) return null;
+  return { record: entry.data, etag: entry.etag };
+}
+
+/**
+ * Aggiorna il record solo se nessun altro l'ha modificato nel frattempo
+ * (due messaggi inviati in parallelo non si sovrascrivono a vicenda).
+ * Restituisce false in caso di conflitto.
+ */
+export async function updateConversation(record, etag) {
+  const { modified } = await conversations().setJSON(record.id, record, {
+    onlyIfMatch: etag,
+    metadata: { created_at: record.created_at, status: record.status },
+  });
+  return modified;
+}
+
 export async function saveImage(id, base64, mediaType) {
   await images().set(id, base64, { metadata: { media_type: mediaType } });
 }
