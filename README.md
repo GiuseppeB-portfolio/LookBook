@@ -2,82 +2,97 @@
 
 Sistema di valutazione automatica del prezzo dei capi d'abbigliamento usati per **LookBook**, marketplace italiano di moda second-hand.
 
-L'utente carica la foto del capo, indica categoria, brand e stato; un modello Claude (Anthropic) analizza immagine e dati e restituisce un prezzo consigliato, un range realistico, una motivazione strutturata e dei suggerimenti per vendere più velocemente. Dopo la valutazione l'utente può continuare la conversazione con domande di approfondimento sullo stesso capo (cambio di prezzo, testo dell'annuncio, foto).
+L'utente carica la foto del capo, indica categoria, brand e stato; un modello Claude (Anthropic) analizza immagine e dati e restituisce un prezzo consigliato, un range realistico, una motivazione strutturata e dei suggerimenti per vendere più velocemente. Dopo la valutazione l'utente può fare domande di approfondimento sullo stesso capo (cambio di prezzo, testo dell'annuncio, foto) e ricevere le risposte in streaming.
 
 **Demo live:** [lookbook-smart-pricing.netlify.app](https://lookbook-smart-pricing.netlify.app)
 
 <!-- Per aggiungere uno screenshot: salva l'immagine in docs/screenshot.png e togli il commento alla riga seguente -->
 <!-- ![Esempio di valutazione](docs/screenshot.png) -->
 
+Le modifiche fatte dopo la revisione del progetto sono elencate in [CHANGELOG.md](CHANGELOG.md).
+
 ## Stack
 
 | Livello | Tecnologia |
 |---|---|
-| Front end | React 19 + Vite |
-| Back end | Netlify Functions (Node.js 22) |
-| LLM | Claude via `@anthropic-ai/sdk`, con structured outputs (JSON Schema) |
-| Persistenza | Netlify Blobs |
+| Front end | React 19 + Vite, stato con `useReducer` e hook personalizzati |
+| Back end | Netlify Functions (Node.js 22), una funzione per rotta |
+| LLM | Claude via `@anthropic-ai/sdk`: structured outputs, streaming, prompt caching |
+| Validazione | Zod: una sola definizione per input, JSON Schema dell'output e controlli |
+| Persistenza | Netlify Blobs con scritture condizionali (etag) |
 | Deploy | Netlify |
 
 ## Architettura
 
 ```
 Browser (React)
-  │  1. ridimensiona la foto (max 1568 px, JPEG) e la converte in base64
-  │  2. POST /api/valuta  { category, brand, condition, image }
-  ▼
-Netlify Function  netlify/functions/valuta.mjs
-  │  3. valida l'input (enum, lunghezze, formato reale dell'immagine dai magic bytes)
-  │  4. chiama Claude: system prompt + user message (immagine + dati nei tag XML)
-  │     con output_config.format = JSON Schema → risposta sempre in JSON valido
-  │  5. controlla la coerenza dei numeri (min ≤ prezzo ≤ max)
-  │  6. salva conversazione e immagine su Netlify Blobs
-  ▼
-Risposta JSON → renderizzata dal front end
+  │
+  ├─ POST /api/valuations ──────────────► valuations-create.mjs
+  │    foto (base64), categoria,              valida con Zod → Claude (structured output)
+  │    brand, stato                           → salva record e foto → vista pubblica
+  │
+  ├─ GET  /api/valuations/:id ──────────► valuations-get.mjs
+  │                                           vista pubblica: risultato, chat, domande rimaste
+  ├─ GET  /api/valuations/:id/image ────► valuations-image.mjs
+  │                                           la foto come immagine (non dentro il JSON)
+  └─ POST /api/valuations/:id/messages ─► valuations-messages.mjs
+       domanda successiva                     1. prenota il turno (scrittura condizionale)
+                                              2. Claude in streaming → eventi SSE al browser
+                                              3. chiude il turno (ok o errore) nel record
 
-Domande successive
-  POST /api/valuta  { conversation_id, message }
-  → la funzione ricarica cronologia e foto da Blobs, le reinvia a Claude
-    con la nuova domanda e salva il turno con scrittura condizionale (etag)
+Tutti gli handler usano gli stessi servizi in netlify/lib:
+  valuationService  logica applicativa (valutazione, prenotazione e chiusura dei turni)
+  claude            unico punto di contatto con l'SDK Anthropic
+  repository        Netlify Blobs, con aggiornamenti condizionali e retry
+  records           formato del record, vista pubblica, limiti (funzioni pure)
+  schemas           schemi Zod di input e output
 ```
 
 ## Struttura del progetto
 
 ```
 LookBook/
-├── index.html
-├── netlify.toml                  # build, functions, dev server, redirect SPA
+├── netlify.toml
 ├── package.json
-├── vite.config.js
-├── .env.example                  # variabili d'ambiente da configurare
-├── public/
-│   └── favicon.svg
 ├── shared/
-│   └── options.js                # categorie, stati e limiti condivisi FE/BE
-├── src/                          # front end React
-│   ├── main.jsx
-│   ├── App.jsx
-│   ├── index.css
-│   ├── components/
-│   │   ├── FollowUpChat.jsx      # conversazione a più turni
-│   │   ├── ImageUpload.jsx
-│   │   ├── PricingForm.jsx
-│   │   └── PricingResult.jsx
-│   └── lib/
-│       ├── api.js                # chiamate all'endpoint
-│       └── image.js              # resize + base64 lato client
+│   └── options.js                 # categorie, stati, limiti e messaggi condivisi FE/BE
 ├── netlify/
-│   ├── functions/
-│   │   └── valuta.mjs            # unico endpoint: valutazione, domande successive, recupero
+│   ├── functions/                 # un handler piccolo per rotta
+│   │   ├── valuations-create.mjs
+│   │   ├── valuations-get.mjs
+│   │   ├── valuations-image.mjs
+│   │   └── valuations-messages.mjs
 │   └── lib/
-│       ├── systemPrompt.mjs      # system prompt dell'LLM (versionato)
-│       ├── schema.mjs            # JSON Schema della risposta
-│       ├── userMessage.mjs       # user message e ricostruzione della cronologia
-│       ├── validation.mjs        # validazione input e normalizzazione output
-│       └── storage.mjs           # persistenza su Netlify Blobs
-└── tests/
-    ├── followup.test.js
-    └── validation.test.js
+│       ├── claude.mjs             # chiamate a Claude, classificazione degli errori
+│       ├── config.mjs             # modello, timeout, limiti
+│       ├── http.mjs               # risposte JSON, HttpError, gestione centralizzata
+│       ├── records.mjs            # formato del record, vista pubblica, migrazione v1 → v2
+│       ├── repository.mjs         # Netlify Blobs
+│       ├── schemas.mjs            # schemi Zod
+│       ├── sse.mjs                # risposta Server-Sent Events
+│       ├── valuationService.mjs   # logica applicativa
+│       └── prompt/
+│           ├── systemPrompt.mjs   # system prompt (versionato)
+│           └── messages.mjs       # user message e cronologia
+├── src/
+│   ├── App.jsx                    # solo composizione: nessuno stato proprio
+│   ├── api/client.js              # client delle API, lettura dello streaming
+│   ├── hooks/
+│   │   ├── useValuation.js        # invio, avanzamento, annullamento, ripristino
+│   │   ├── useRestoreFromUrl.js   # riapre la valutazione presente nell'URL
+│   │   └── useFollowUpChat.js     # chat in streaming
+│   ├── state/                     # reducer puri, testati senza browser
+│   │   ├── valuationReducer.js
+│   │   └── chatReducer.js
+│   ├── components/
+│   │   ├── PricingForm.jsx        # form con errori per campo e ARIA
+│   │   ├── ImageUpload.jsx
+│   │   ├── ValuationProgress.jsx  # passaggi di avanzamento + annulla
+│   │   ├── ResultSkeleton.jsx
+│   │   ├── PricingResult.jsx
+│   │   └── FollowUpChat.jsx
+│   └── lib/                       # image.js (resize), sse.js (parser), url.js
+└── tests/                         # unitari + integrazione (Blobs locale, Claude simulato)
 ```
 
 ## Avvio in locale
@@ -90,21 +105,19 @@ cp .env.example .env        # poi inserisci ANTHROPIC_API_KEY nel file .env
 npm run dev
 ```
 
-`npm run dev` avvia `netlify dev`: front end, Functions e Blobs emulati insieme su **http://localhost:8888**. Usa questo indirizzo, non la porta 5173 di Vite, altrimenti `/api/valuta` non risponde.
-
-Altri comandi:
+`npm run dev` avvia `netlify dev`: front end, Functions e Blobs emulati insieme su **http://localhost:8888**. Usa questo indirizzo, non la porta 5173 di Vite, altrimenti le API non rispondono.
 
 ```bash
-npm test          # test unitari di validazione e normalizzazione
+npm test          # test unitari e di integrazione (non serve la chiave API)
 npm run build     # build di produzione in dist/
 ```
 
 ## Deploy su Netlify
 
 1. Su Netlify: **Add new project → Import an existing project → GitHub** e scegli il repository `LookBook`.
-2. Le impostazioni di build vengono lette da `netlify.toml` (comando `npm run build`, cartella `dist`, funzioni in `netlify/functions`).
-3. In **Project configuration → Environment variables** aggiungi `ANTHROPIC_API_KEY` (e, se vuoi, `ANTHROPIC_MODEL`).
-4. Avvia il deploy. Netlify Blobs non richiede configurazione: le credenziali vengono iniettate automaticamente nella funzione.
+2. Le impostazioni di build vengono lette da `netlify.toml`.
+3. In **Project configuration → Environment variables** aggiungi `ANTHROPIC_API_KEY`.
+4. Avvia il deploy. Netlify Blobs non richiede configurazione.
 
 ## Variabili d'ambiente
 
@@ -112,92 +125,91 @@ npm run build     # build di produzione in dist/
 |---|---|---|---|
 | `ANTHROPIC_API_KEY` | sì | – | Chiave generata su console.anthropic.com |
 | `ANTHROPIC_MODEL` | no | `claude-haiku-5-5` | Modello Claude da usare |
-| `LLM_TIMEOUT_MS` | no | `9000` | Timeout della chiamata a Claude |
+| `LLM_TIMEOUT_MS` | no | `25000` | Timeout della singola chiamata a Claude |
 
-**Scelta del modello.** Il default è Haiku perché le funzioni sincrone di Netlify vanno in timeout dopo 10 secondi (26 sul piano Pro, su richiesta al supporto). Sonnet (`claude-sonnet-5-5`) dà stime più ragionate ma è più lento: usalo se hai il timeout esteso, alzando anche `LLM_TIMEOUT_MS` (per esempio a 24000).
+**Scelta del modello.** Il limite di esecuzione delle funzioni sincrone e in streaming di Netlify è di 60 secondi. Haiku resta il default per costo e velocità; Sonnet (`claude-sonnet-5-5`) è utilizzabile senza modifiche al codice. Il timeout di 25 secondi lascia margine per registrare l'errore e rispondere prima che Netlify interrompa la funzione.
 
 ## API
 
-### `POST /api/valuta`
+Gli errori hanno sempre la forma `{ "error": "messaggio", "code"?: "...", "fields"?: { "campo": "messaggio" } }`.
 
-Request:
+### `POST /api/valuations`
 
 ```json
-{
-  "category": "Jeans",
-  "brand": "Levi's",
-  "condition": "buono",
-  "image": "<base64 JPEG/PNG/WebP, max 4 MB>"
-}
+{ "category": "Felpe", "brand": "Zara", "condition": "buono", "image": "<base64 JPEG/PNG/WebP, max 4 MB>" }
 ```
 
-Response `200`:
+`201` con la vista pubblica (vedi sotto). `400` con `fields` se i dati non sono validi (un messaggio per campo, mostrato sotto il campo corrispondente).
+
+### `GET /api/valuations/:id`
+
+Vista pubblica, l'unica forma in cui una valutazione esce dal server:
 
 ```json
 {
-  "conversation_id": "ce0372da-8808-4a85-9354-cb7e4efd8321",
-  "persisted": true,
-  "suggested_price": 22,
-  "range": { "min": 18, "max": 27 },
-  "motivation": "...",
-  "selling_tips": ["...", "..."],
-  "analysis": {
-    "category": "...", "brand": "...", "condition": "...",
-    "season": "...", "rarity": "...", "demand": "..."
+  "id": "…",
+  "created_at": "2026-12-10T10:00:00.000Z",
+  "item": { "category": "Felpe", "brand": "Zara", "condition": "buono", "image_url": "/api/valuations/…/image" },
+  "result": {
+    "suggested_price": 12,
+    "range": { "min": 8, "max": 16 },
+    "motivation": "…",
+    "selling_tips": ["…"],
+    "analysis": { "category": "…", "brand": "…", "condition": "…", "season": "…", "rarity": "…", "demand": "…" },
+    "confidence": "media"
   },
-  "confidence": "alta"
+  "chat": [{ "id": "…-q", "role": "user", "content": "…" }, { "id": "…-a", "role": "assistant", "content": "…" }],
+  "followups_left": 9,
+  "saved": true,
+  "can_chat": true
 }
 ```
 
-Oltre ai campi richiesti dalla specifica (`suggested_price`, `range`, `motivation`, `selling_tips`), la risposta include `analysis` (valutazione dei singoli fattori) e `confidence` (alta, media, bassa).
+Modello, versione del prompt, token, latenze, errori interni e output grezzo del modello restano solo nel record sul server.
 
-Errori: `400` input non valido (con `details`), `429` rate limit, `502` risposta del modello non valida, `504` timeout.
+### `GET /api/valuations/:id/image`
 
-### `POST /api/valuta` (domanda successiva)
+La foto del capo, servita come immagine con cache privata del browser.
 
-Se il body contiene `conversation_id`, la richiesta è una domanda sulla valutazione già fatta.
-
-Request:
+### `POST /api/valuations/:id/messages`
 
 ```json
-{
-  "conversation_id": "ce0372da-8808-4a85-9354-cb7e4efd8321",
-  "message": "E se lo metto a 18 euro?"
-}
+{ "message": "E se lo metto a 18 euro?" }
 ```
 
-Response `200`:
+Errori di validazione (`400`), valutazione inesistente (`404`), risposta già in corso (`409`, `code: "busy"`) e limite raggiunto (`409`, `code: "limit_reached"`) arrivano come JSON **prima** di qualsiasi chiamata al modello. Poi la risposta arriva in streaming come Server-Sent Events:
 
-```json
-{
-  "conversation_id": "ce0372da-8808-4a85-9354-cb7e4efd8321",
-  "reply": "A 18 euro sei sopra il massimo del range...",
-  "followups_left": 9
-}
+```
+event: delta   data: {"text":"A 18 euro "}
+event: delta   data: {"text":"sei sopra il range…"}
+event: done    data: {"messages":[…domanda e risposta con id…],"followups_left":8}
 ```
 
-La funzione ricarica dal Blob la cronologia completa (foto compresa) e la invia a Claude insieme alla nuova domanda, così il modello ricorda il capo e la stima fatta. Le risposte successive sono in testo semplice, non in JSON. Limiti: 10 domande per valutazione, 1000 caratteri per messaggio. Errori aggiuntivi: `404` conversazione inesistente, `409` limite raggiunto o conversazione modificata in parallelo.
+oppure `event: error  data: {"error":"…","code":"…","followups_left":8}`.
 
-### `GET /api/valuta?id=<conversation_id>[&image=1]`
+## Persistenza e concorrenza
 
-Restituisce il record completo della conversazione salvata; con `image=1` include la foto in base64.
+Ogni valutazione è un record nello store `conversations`; la foto sta nello store `item-images`. Il record contiene input, testo inviato a Claude, output grezzo e validato, token (comprese letture e scritture della cache), latenze e un array `followups` con ogni turno: domanda, risposta, esito e metriche. Gli errori, di qualunque tipo, sono registrati nello stesso modo (`status: "error"` con un `code` stabile e il dettaglio tecnico solo lato server).
 
-## Persistenza dei dati conversazionali
+**Prenotazione del turno.** Prima di chiamare Claude la funzione aggiunge al record un turno `pending` con una scrittura condizionale sull'etag letto. Se nel frattempo un'altra richiesta ha modificato il record, la scrittura fallisce, il record viene riletto e la richiesta trova il turno in corso: riceve `409` senza aver consumato una chiamata al modello. Per lo stesso motivo il limite di domande non si può superare con richieste parallele. Un turno `pending` più vecchio di 75 secondi (funzione interrotta) viene marcato `abandoned` e non blocca più la conversazione.
 
-Ogni valutazione, riuscita o fallita, viene salvata su Netlify Blobs:
+**Limiti.** Al massimo 10 risposte riuscite e 15 tentativi totali per valutazione: anche i tentativi falliti sono limitati.
 
-- store `conversations`: id, data, modello, versione del system prompt, input, tutti i messaggi della conversazione (user e assistant, turno per turno), risultato, `usage` dei token, latenza, `stop_reason`, eventuali errori e correzioni applicate; l'array `followups` registra modello, versione del prompt, token, latenza ed esito di ogni domanda successiva;
-- store `item-images`: la foto in base64, separata per tenere leggeri i record (nel messaggio salvato l'immagine è sostituita da un riferimento).
+**Formato precedente.** I record salvati prima della revisione vengono convertiti al volo nel nuovo formato (`records.mjs → upgradeRecord`), quindi i vecchi link continuano a funzionare.
 
-Salvare la versione del system prompt permette di confrontare le stime prima e dopo una modifica al prompt.
+## Costi e latenza
 
-Gli aggiornamenti usano una scrittura condizionale (`onlyIfMatch` con l'etag letto): se due messaggi della stessa conversazione arrivano insieme, il secondo non sovrascrive il primo ma riceve un errore `409`.
+- **Prompt caching automatico** (`cache_control` a livello di richiesta): system prompt, foto e cronologia vengono letti dalla cache nei turni successivi invece di essere rielaborati per intero. Su Haiku 5.5 la soglia minima è di 512 token, ampiamente superata. L'effetto si verifica nel record: `usage.cache_read_input_tokens` dei turni successivi.
+- **Streaming** delle risposte della chat: il primo testo compare dopo pochi istanti invece che a risposta completa.
 
-Dopo una valutazione l'id viene aggiunto all'URL (`?c=<id>`): ricaricando la pagina o aprendo il link, l'app recupera valutazione e chat dal server.
+## Qualità
+
+- `npm test`: test unitari (schemi, vista pubblica, limiti, reducer, parser SSE) e di integrazione delle quattro rotte con Netlify Blobs locale e un server Anthropic simulato (streaming, doppio invio, limiti, errori, record del formato precedente).
+- Accessibilità verificata con axe-core sugli stati principali (form, errori, attesa, risultato, chat): nessuna violazione WCAG 2.1 AA rilevata. Errori collegati ai campi con `aria-invalid` e `aria-describedby`, focus spostato sul primo campo da correggere, controlli raggiungibili da tastiera con focus visibile, range descritto in testo per gli screen reader, annunci della chat solo a risposta completata.
 
 ## Note e limiti
 
-- **Costi e abusi.** L'endpoint è pubblico: chiunque conosca l'URL può consumare credito API. Imposta un limite di spesa nella console Anthropic; per un uso reale aggiungi autenticazione e rate limiting.
-- **Privacy.** Le foto vengono conservate. Il recupero avviene solo tramite id (UUID non indovinabile) e non esiste un endpoint che elenchi tutte le conversazioni.
-- **Formati.** Le foto HEIC degli iPhone non sono supportate dal browser: l'utente deve caricarle in JPEG/PNG/WebP (iOS di solito converte automaticamente in fase di upload).
-- **Stime.** Il prezzo è una stima del modello basata su euristiche descritte nel system prompt, non su dati di vendita reali. Un'evoluzione naturale è passare al modello esempi di prezzi effettivi dal marketplace.
+- **Costi e abusi.** Gli endpoint sono pubblici: imposta un limite di spesa nella console Anthropic; per un uso reale servono autenticazione e rate limiting.
+- **Condivisione.** Chi ha il link (`?c=<id>`) vede risultato, chat e foto, ma nessun metadato interno. L'id è un UUID non indovinabile e non esiste un endpoint che elenchi le valutazioni.
+- **Concorrenza in locale.** L'emulatore di Netlify Blobs usato da `netlify dev` non applica le scritture condizionali in modo atomico per richieste nello stesso istante; in produzione Netlify le applica in modo atomico. Netlify consiglia comunque un database transazionale (per esempio Netlify DB) quando i vincoli devono reggere carichi concorrenti elevati: è l'evoluzione naturale se l'app crescesse.
+- **Stime.** Il prezzo è una stima del modello basata su euristiche descritte nel system prompt, non su dati di vendita reali.

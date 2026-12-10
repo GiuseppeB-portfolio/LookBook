@@ -48,5 +48,14 @@ export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 export const BRAND_MAX_LENGTH = 60;
 
 // Conversazione a più turni
-export const MAX_FOLLOWUPS = 10; // domande successive per valutazione, per contenere i costi
+export const MAX_FOLLOWUPS = 10; // risposte riuscite per valutazione, per contenere i costi
+export const MAX_FOLLOWUP_ATTEMPTS = 15; // tentativi totali, errori compresi: i fallimenti non sono illimitati
 export const FOLLOWUP_MAX_LENGTH = 1000; // caratteri per messaggio
+
+// Messaggi di validazione condivisi: il front end mostra gli stessi testi del server
+export const FIELD_MESSAGES = {
+  image: "Carica una foto del capo.",
+  category: "Scegli una categoria.",
+  brand: 'Indica il brand (scrivi "Senza marca" se non c\'è).',
+  condition: "Indica lo stato del capo.",
+};
